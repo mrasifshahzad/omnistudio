@@ -1,30 +1,29 @@
 "use client";
 import { useState, useEffect, useRef } from "react";
 
-// ---------- helpers (previously lib.ts, now inline so no extra file can go missing) ----------
+// ---------- helpers ----------
 const DEMO = true;                 // set to false once real video URLs exist
 const EXT = DEMO ? "txt" : "mp4";  // demo files are text placeholders, not real video
+const JOB_COST = 10;               // default credits per generated video/image
 
 const MODELS = {
   video: [
-    { name: "OmniFlash Fast", note: "Quick renders, lowest credits" },
-    { name: "Veo 3.1", note: "Best quality, cinematic" },
-    { name: "Veo 3.1 Fast", note: "Veo look, faster turnaround" },
-    { name: "Veo 3", note: "Stable cinematic model" },
+    { name: "OmniFlash Fast", credits: 10, note: "Quick renders, lowest credits" },
+    { name: "Veo 3.1", credits: 20, note: "Best quality, cinematic" },
+    { name: "Veo 3.1 Fast", credits: 15, note: "Veo look, faster turnaround" },
+    { name: "Veo 3", credits: 15, note: "Stable cinematic model" },
   ],
   image: [
-    { name: "Imagen 4", note: "Photoreal, detailed" },
-    { name: "Nano Banana 2", note: "Fast image + edits" },
-    { name: "GPT Image", note: "Strong prompt following" },
+    { name: "Imagen 4", credits: 10, note: "Photoreal, detailed" },
+    { name: "Nano Banana 2", credits: 5, note: "Fast image + edits" },
+    { name: "GPT Image", credits: 10, note: "Strong prompt following" },
   ],
 };
 
-/** File name = prompt number only. Number never shifts when another prompt fails. */
 const FEATURED_VIDEO = "https://files.catbox.moe/owo79x.mp4";
 const RETENTION = 48 * 60 * 60 * 1000; // generation history is kept for 48 hours
 const STORE_KEY = "omnistudio:v1";
-// Sample pricing: edit freely. "Upgrade" opens WhatsApp until a payment system is connected.
-const JOB_COST = 10; // credits per generated video/image (same as the charge in addJobs)
+
 const PLANS = [
   { id: "lite", name: "Lite", tag: "For everyday AI creation", badges: ["LITE"], hot: false, price: "2,249", credits: 3825, bulk: 30,
     features: ["Bulk Generation", "Reference to Video", "Reference to Image", "Character Consistency", "Thumbnail Generator"] },
@@ -35,46 +34,52 @@ const PLANS = [
   { id: "pro", name: "Pro", tag: "For agencies & professionals", badges: ["PRO", "FOR CREATORS"], hot: false, price: "8,999", credits: 16800, bulk: 100,
     features: ["Image to Video", "Reference to Video", "Reference to Image", "Thumbnail Generator", "Character Consistency", "First & Last Frame"] },
 ];
+
 const TITLES: Record<string, string> = { home: "Home", jobs: "My Jobs", history: "Generation History", plans: "Upgrade Plans" };
 const leftLabel = (ms: number) => { const m = Math.max(0, Math.floor(ms / 60000)); return m >= 60 ? `${Math.floor(m / 60)}h ${m % 60}m` : `${m}m`; };
 const fileName = (n: number) => `Video ${n}.${EXT}`;
+
 /** "2-5, 8" -> {2,3,4,5,8} */
-const parseNumbers = (t: string) => { const out = new Set<number>(); for (const p of t.split(/[,\s]+/).filter(Boolean)) { const m = p.match(/^(\d+)(?:-(\d+))?$/); if (!m) continue; const a = +m[1], b = m[2] ? +m[2] : a; for (let i = Math.min(a, b); i <= Math.max(a, b) && i <= 10000; i++) out.add(i); } return out; };
-/** Demo only: prompts containing these words simulate a policy failure. A real backend sets this per job. */
-const DEMO_FAIL = /\b(violation|blocked)\b/i;
-
-// ---- tiny dependency-free ZIP writer (store, no compression) ----
-const CRC_TABLE = (() => { const t: number[] = []; for (let n = 0; n < 256; n++) { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1; t[n] = c >>> 0; } return t; })();
-const crc32 = (b: Uint8Array) => { let c = 0xffffffff; for (let i = 0; i < b.length; i++) c = CRC_TABLE[(c ^ b[i]) & 255] ^ (c >>> 8); return (c ^ 0xffffffff) >>> 0; };
-
-function makeZipBytes(files: { name: string; data: Uint8Array }[]): Uint8Array[] {
-  const enc = new TextEncoder(); const out: Uint8Array[] = []; const cen: Uint8Array[] = []; let off = 0;
-  for (const f of files) {
-    const nm = enc.encode(f.name), crc = crc32(f.data), size = f.data.length;
-    const l = new DataView(new ArrayBuffer(30));
-    l.setUint32(0, 0x04034b50, true); l.setUint16(4, 20, true); l.setUint16(6, 0x0800, true); l.setUint16(12, 0x21, true);
-    l.setUint32(14, crc, true); l.setUint32(18, size, true); l.setUint32(22, size, true); l.setUint16(26, nm.length, true);
-    out.push(new Uint8Array(l.buffer), nm, f.data);
-    const c = new DataView(new ArrayBuffer(46));
-    c.setUint32(0, 0x02014b50, true); c.setUint16(4, 20, true); c.setUint16(6, 20, true); c.setUint16(8, 0x0800, true); c.setUint16(14, 0x21, true);
-    c.setUint32(16, crc, true); c.setUint32(20, size, true); c.setUint32(24, size, true); c.setUint16(28, nm.length, true); c.setUint32(42, off, true);
-    cen.push(new Uint8Array(c.buffer), nm);
-    off += 30 + nm.length + size;
+const parseNumbers = (t: string) => {
+  const out = new Set<number>();
+  for (const p of t.split(/[,\s]+/).filter(Boolean)) {
+    const m = p.match(/^(\d+)(?:-(\d+))?$/);
+    if (!m) continue;
+    const a = +m[1], b = m[2] ? +m[2] : a;
+    for (let i = Math.min(a, b); i <= Math.max(a, b) && i <= 10000; i++) out.add(i);
   }
-  const e = new DataView(new ArrayBuffer(22));
-  e.setUint32(0, 0x06054b50, true); e.setUint16(8, files.length, true); e.setUint16(10, files.length, true);
-  e.setUint32(12, cen.reduce((a, p) => a + p.length, 0), true); e.setUint32(16, off, true);
-  return [...out, ...cen, new Uint8Array(e.buffer)];
-}
-const makeZip = (files: { name: string; data: Uint8Array }[]) =>
-  new Blob(makeZipBytes(files) as BlobPart[], { type: "application/zip" });
+  return out;
+};
+
+/** Parses lines and preserves explicit leading numbers (e.g. "1. Prompt" or "4) Prompt") */
+const parsePromptLines = (text: string, fallbackStart: number) => {
+  const rawLines = text.split("\n").map((l) => l.trim()).filter(Boolean);
+  let autoNo = fallbackStart;
+  return rawLines.map((line) => {
+    const match = line.match(/^(\d+)[\.\)\-:\s]+(.*)$/);
+    if (match && match[2].trim()) {
+      const explicitNo = parseInt(match[1], 10);
+      autoNo = Math.max(autoNo, explicitNo + 1);
+      return { n: explicitNo, prompt: match[2].trim() };
+    }
+    const assigned = autoNo++;
+    return { n: assigned, prompt: line };
+  });
+};
+
+const DEMO_FAIL = /\b(violation|blocked)\b/i;
 
 /** Replace with a real fetch(job.url) once the backend returns video files. */
 const getAsset = async (j: { prompt: string; model: string }) =>
   new TextEncoder().encode(`OmniStudio demo placeholder\nModel: ${j.model}\nPrompt: ${j.prompt}\n`);
 
 function save(blob: Blob, name: string) {
-  const a = document.createElement("a"); a.href = URL.createObjectURL(blob); a.download = name; a.click();
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = name;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
   setTimeout(() => URL.revokeObjectURL(a.href), 1500);
 }
 
@@ -127,7 +132,7 @@ function Upload({ label, value, onChange }: { label: string; value?: string; onC
 function FeaturedVideo({ src }: { src: string }) {
   const ref = useRef<HTMLVideoElement>(null);
   const [playing, setPlaying] = useState(true); const [muted, setMuted] = useState(true);
-  useEffect(() => { // React does not reliably set the muted attribute, and browsers only autoplay muted video
+  useEffect(() => {
     const v = ref.current; if (!v) return; v.muted = true; v.play().catch(() => setPlaying(false));
   }, []);
   const toggle = () => { const v = ref.current; if (v) { if (v.paused) v.play().catch(() => {}); else v.pause(); } };
@@ -166,7 +171,7 @@ function ProfileMenu({ me, onGo, onOut }: { me: Me | null; onGo: (p: string) => 
   </div>);
 }
 
-function ModelDropdown({ models, value, onChange }: { models: { name: string; note: string }[]; value: string; onChange: (v: string) => void }) {
+function ModelDropdown({ models, value, onChange, unit = "video" }: { models: { name: string; credits: number; note: string }[]; value: string; onChange: (v: string) => void; unit?: string }) {
   const [open, setOpen] = useState(false);
   const box = useRef<HTMLDivElement>(null);
   useEffect(() => {
@@ -176,10 +181,20 @@ function ModelDropdown({ models, value, onChange }: { models: { name: string; no
     document.addEventListener("mousedown", away); document.addEventListener("keydown", esc);
     return () => { document.removeEventListener("mousedown", away); document.removeEventListener("keydown", esc); };
   }, [open]);
-  return (<div className="dd" ref={box}>
-    <button type="button" className="dd-btn" aria-haspopup="listbox" aria-expanded={open} onClick={() => setOpen(!open)}><span>{value}</span><span aria-hidden="true">▾</span></button>
-    {open && <ul className="dd-list" role="listbox">{models.map((m) => <li key={m.name} role="option" aria-selected={m.name === value}>
-      <button type="button" className={m.name === value ? "on" : ""} onClick={() => { onChange(m.name); setOpen(false); }}><b>{m.name}</b><span>{m.note}</span></button></li>)}</ul>}
+  const selected = models.find((m) => m.name === value) ?? models[0];
+  return (<div className="dd" ref={box} style={{ width: "100%" }}>
+    <button type="button" className="dd-btn" style={{ width: "100%", display: "flex", justifyContent: "space-between", alignItems: "center" }} aria-haspopup="listbox" aria-expanded={open} onClick={() => setOpen(!open)}>
+      <span><b>{selected.name}</b> <small style={{ color: "var(--mute)", marginLeft: 6 }}>({selected.credits} credits / {unit})</small></span>
+      <span aria-hidden="true">▾</span>
+    </button>
+    {open && <ul className="dd-list" role="listbox" style={{ width: "100%" }}>{models.map((m) => <li key={m.name} role="option" aria-selected={m.name === value}>
+      <button type="button" className={m.name === value ? "on" : ""} onClick={() => { onChange(m.name); setOpen(false); }}>
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", width: "100%" }}>
+          <b>{m.name}</b>
+          <span style={{ fontSize: 12, fontWeight: 600, color: "var(--blue)" }}>{m.credits} credits / {unit}</span>
+        </div>
+        <span>{m.note}</span>
+      </button></li>)}</ul>}
   </div>);
 }
 
@@ -191,64 +206,86 @@ export default function Studio() {
   const [cName, setCName] = useState(""); const [cDesc, setCDesc] = useState(""); const [cImg, setCImg] = useState<string>();
   const [prompt, setPrompt] = useState(""); const [start, setStart] = useState<string>(); const [end, setEnd] = useState<string>();
   const [bulk, setBulk] = useState(""); const [model, setModel] = useState(""); const [nextNo, setNextNo] = useState(1);
-  const [zipping, setZipping] = useState(false);
-  const [nameMode, setNameMode] = useState<"" | "prompt" | "seq">(""); const [rangeText, setRangeText] = useState("");
+  const [downloadingAll, setDownloadingAll] = useState(false);
+  const [nameMode, setNameMode] = useState<"" | "prompt" | "seq">("prompt"); const [rangeText, setRangeText] = useState("");
   const [session, setSession] = useState(true); const [loaded, setLoaded] = useState(false); const [now, setNow] = useState(0);
   const [aspect, setAspect] = useState("16:9"); const [res, setRes] = useState("720p"); const [dur, setDur] = useState("8");
 
   useEffect(() => { const t = setInterval(() => setJobs((js) => !js.some((j) => j.progress < 100) ? js : js.map((j) => j.progress < 100 ? { ...j, progress: Math.min(100, j.progress + 4 + Math.random() * 8) } : j)), 600); return () => clearInterval(t); }, []);
   useEffect(() => { document.documentElement.dataset.dark = dark ? "1" : "0"; }, [dark]);
-  useEffect(() => { // who is signed in? (decided by the server session cookie)
+  useEffect(() => {
     fetch("/api/auth/me").then(async (r) => {
       const d = await r.json().catch(() => ({}));
       if (!r.ok || d.must_change_password) location.href = "/login"; else setMe(d);
-    }).catch(() => { /* offline: stay on the loading screen */ });
+    }).catch(() => {});
   }, []);
-  const storeKey = me ? `${STORE_KEY}:${me.id}` : "";   // history is kept per client, not per browser
-  useEffect(() => { // restore this client's history, dropping anything older than 48 hours
+  const storeKey = me ? `${STORE_KEY}:${me.id}` : "";
+  useEffect(() => {
     if (!storeKey) return;
     try {
       const d = JSON.parse(localStorage.getItem(storeKey) ?? "null"); const t = Date.now();
       if (d) { setJobs((d.jobs ?? []).filter((j: Job) => t - j.at < RETENTION)); setNextNo(d.nextNo ?? 1); }
-    } catch { /* storage unavailable: start fresh */ }
+    } catch {}
     setNow(Date.now()); setLoaded(true);
   }, [storeKey]);
   useEffect(() => {
     if (!loaded || !storeKey) return;
-    try { localStorage.setItem(storeKey, JSON.stringify({ jobs, nextNo })); } catch { /* ignore */ }
+    try { localStorage.setItem(storeKey, JSON.stringify({ jobs, nextNo })); } catch {}
   }, [jobs, nextNo, loaded, storeKey]);
-  useEffect(() => { // every minute: delete expired history automatically
+  useEffect(() => {
     const t = setInterval(() => { const n = Date.now(); setNow(n); setJobs((js) => js.some((j) => n - j.at >= RETENTION) ? js.filter((j) => n - j.at < RETENTION) : js); }, 60000);
     return () => clearInterval(t);
   }, []);
+
   const tool = T.find((t) => t.id === page);
-  const models = tool?.group === G.img ? MODELS.image : MODELS.video;
-  const curModel = models.some((m) => m.name === model) ? model : models[0].name;
+  const isImageTool = tool?.group === G.img;
+  const models = isImageTool ? MODELS.image : MODELS.video;
+  const selectedModelObj = models.find((m) => m.name === model) ?? models[0];
+  const curModel = selectedModelObj.name;
+  const modelCredits = selectedModelObj.credits;
+
   const showModel = tool?.kind === "video" || tool?.kind === "bulk" || tool?.group === G.img || ["ext", "ugc", "avatar"].includes(tool?.id ?? "");
   const running = jobs.filter((j) => j.progress < 100).length;
-  const toLines = (t: string) => t.split("\n").map((l) => l.trim()).filter(Boolean);
-  const lines = toLines(bulk);
-  const vList = toLines(prompt);
+
+  const parsedBulk = parsePromptLines(bulk, nextNo);
+  const parsedVideo = parsePromptLines(prompt, nextNo);
+
   const isDone = (j: Job) => j.progress >= 100 && !j.fail;
   const ordered = [...jobs].sort((a, b) => a.n - b.n);
   const doneList = ordered.filter(isDone);
   const failedList = ordered.filter((j) => j.progress >= 100 && j.fail);
   const chosen = doneList.filter((j) => j.sel);
   const dlList = chosen.length ? chosen : doneList;
-  // prompt = real prompt number (gaps stay); seq = 1..k in download order. No default: user must choose.
+
+  // prompt = real prompt number (gaps stay); seq = 1..k in download order.
   const nameFor = (j: Job) => fileName(nameMode === "seq" ? dlList.indexOf(j) + 1 : j.n);
   const maxN = dlList.reduce((m, j) => Math.max(m, j.n), 0);
   const gaps = Array.from({ length: maxN }, (_, i) => i + 1).filter((n) => !dlList.some((j) => j.n === n));
-  const downloadZip = async () => {
-    if (!nameMode) return; setZipping(true);
-    try { const files = await Promise.all(dlList.map(async (j) => ({ name: nameFor(j), data: await getAsset(j) }))); save(makeZip(files), "omnistudio-videos.zip"); }
-    finally { setZipping(false); }
-  };
-  const downloadOne = async (j: Job) => { if (nameMode) save(new Blob([await getAsset(j) as BlobPart]), nameFor(j)); };
-  /** Server-side limit check + deduction. Nothing is generated unless this returns true. */
-  const charge = async (count: number, kind: string, model: string = curModel): Promise<boolean> => {
+
+  // Direct sequential file downloads (no ZIP)
+  const downloadAllDirect = async () => {
+    if (!nameMode || !dlList.length) return;
+    setDownloadingAll(true);
     try {
-      const r = await fetch("/api/generate", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ count, kind, model }) });
+      for (const j of dlList) {
+        const data = await getAsset(j);
+        save(new Blob([data as BlobPart]), nameFor(j));
+        await new Promise((r) => setTimeout(r, 250)); // slight delay so browser allows multiple files
+      }
+    } finally {
+      setDownloadingAll(false);
+    }
+  };
+
+  const downloadOne = async (j: Job) => {
+    if (!nameMode) return;
+    const data = await getAsset(j);
+    save(new Blob([data as BlobPart]), nameFor(j));
+  };
+
+  const charge = async (count: number, kind: string, modelName: string = curModel): Promise<boolean> => {
+    try {
+      const r = await fetch("/api/generate", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ count, kind, model: modelName }) });
       const d = await r.json().catch(() => ({}));
       if (r.status === 401) { location.href = "/login"; return false; }
       if (!r.ok) {
@@ -260,29 +297,94 @@ export default function Studio() {
       return true;
     } catch { alert("Network error. Please try again."); return false; }
   };
+
   const logout = async () => { await fetch("/api/auth/logout", { method: "POST" }); location.href = "/login"; };
+
   const regenerate = async (j: Job) => {
     const p = (j.edit ?? j.prompt).trim();
-    if (!p) return; if (!(await charge(1, "regenerate", j.model))) return;
+    if (!p) return;
+    if (!(await charge(1, "regenerate", j.model))) return;
     setJobs((js) => js.map((x) => x.id === j.id ? { ...x, prompt: p, edit: undefined, progress: 0, fail: DEMO_FAIL.test(p), refunded: false, hue: hue(p) } : x));
   };
 
   const go = (id: string) => { setPage(id); setPrompt(""); };
-  const addJobs = async (ps: string[], kind: string) => {
-    if (!(await charge(ps.length, kind))) return;
+
+  const addJobs = async (items: { n: number; prompt: string }[], kind: string) => {
+    if (!items.length) return;
+    if (!(await charge(items.length, kind))) return;
     const b = Date.now();
-    setJobs((js) => [...js, ...ps.map((p, i) => ({ id: b + i, n: nextNo + i, at: b, kind, prompt: p, progress: 0, hue: hue(p), sel: false, model: curModel, fail: DEMO_FAIL.test(p), refunded: false }))]);
-    setNextNo(nextNo + ps.length); setPage("jobs");
+    const highestN = items.reduce((max, item) => Math.max(max, item.n), nextNo - 1);
+    setJobs((js) => [
+      ...js,
+      ...items.map((item, i) => ({
+        id: b + i,
+        n: item.n,
+        at: b,
+        kind,
+        prompt: item.prompt,
+        progress: 0,
+        hue: hue(item.prompt),
+        sel: false,
+        model: curModel,
+        fail: DEMO_FAIL.test(item.prompt),
+        refunded: false,
+      })),
+    ]);
+    setNextNo(highestN + 1);
+    setPage("jobs");
   };
 
-  const Picker = () => (<div><label>Characters in this scene</label>
-    {chars.length === 0 && <span style={{ color: "var(--mute)" }}>No characters yet. Add some in Char Consistency.</span>}
-    {chars.map((c) => <button key={c.id} className={"chip" + (picked.includes(c.id) ? " on" : "")} onClick={() => setPicked((p) => p.includes(c.id) ? p.filter((x) => x !== c.id) : [...p, c.id])}>{c.name}</button>)}</div>);
-  const Opts = () => (<div className="row">
-    <div><label>Aspect ratio</label><select value={aspect} onChange={(e) => setAspect(e.target.value)}><option>16:9</option><option>9:16</option><option>1:1</option></select></div>
-    <div><label>Resolution</label><select value={res} onChange={(e) => setRes(e.target.value)}><option>720p</option><option>1080p</option></select></div>
-    <div><label>Duration</label><select value={dur} onChange={(e) => setDur(e.target.value)}><option value="8">8 seconds</option><option value="10">10 seconds</option><option value="15">15 seconds</option></select></div></div>);
-  const ModelPicker = () => (<div className="mrow"><span>Model</span><ModelDropdown models={models} value={curModel} onChange={setModel} /></div>);
+  const Picker = () => (
+    <div style={{ marginTop: 12 }}>
+      <label style={{ display: "block", marginBottom: 6, fontWeight: 600 }}>Characters in this scene</label>
+      {chars.length === 0 && <span style={{ color: "var(--mute)", fontSize: 13 }}>No characters yet. Add some in Char Consistency.</span>}
+      <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+        {chars.map((c) => (
+          <button type="button" key={c.id} className={"chip" + (picked.includes(c.id) ? " on" : "")} onClick={() => setPicked((p) => p.includes(c.id) ? p.filter((x) => x !== c.id) : [...p, c.id])}>
+            {c.name}
+          </button>
+        ))}
+      </div>
+    </div>
+  );
+
+  const Opts = () => (
+    <div style={{ display: "flex", flexDirection: "column", gap: 12, marginTop: 12 }}>
+      <div>
+        <label style={{ display: "block", marginBottom: 4, fontWeight: 600 }}>Aspect Ratio</label>
+        <select style={{ width: "100%" }} value={aspect} onChange={(e) => setAspect(e.target.value)}>
+          <option value="16:9">16:9 (Landscape / YouTube)</option>
+          <option value="9:16">9:16 (Vertical / Shorts / TikTok)</option>
+          <option value="1:1">1:1 (Square)</option>
+        </select>
+      </div>
+      <div>
+        <label style={{ display: "block", marginBottom: 4, fontWeight: 600 }}>Resolution</label>
+        <select style={{ width: "100%" }} value={res} onChange={(e) => setRes(e.target.value)}>
+          <option value="720p">720p HD</option>
+          <option value="1080p">1080p Full HD</option>
+        </select>
+      </div>
+      {!isImageTool && (
+        <div>
+          <label style={{ display: "block", marginBottom: 4, fontWeight: 600 }}>Duration</label>
+          <select style={{ width: "100%" }} value={dur} onChange={(e) => setDur(e.target.value)}>
+            <option value="8">8 seconds</option>
+            <option value="10">10 seconds</option>
+            <option value="15">15 seconds</option>
+          </select>
+        </div>
+      )}
+    </div>
+  );
+
+  const ModelPicker = () => (
+    <div style={{ display: "flex", flexDirection: "column", gap: 6, marginBottom: 14 }}>
+      <label style={{ fontWeight: 600, fontSize: 13 }}>AI Model &amp; Credit Cost</label>
+      <ModelDropdown models={models} value={curModel} onChange={setModel} unit={isImageTool ? "image" : "video"} />
+    </div>
+  );
+
   const Out = () => <div className="card"><h3>Output</h3><div className="empty">Nothing generated yet<br />Your creation will appear in My Jobs</div></div>;
 
   const nav = (id: string, label: string, sub?: string, ico?: string, extra?: React.ReactNode) =>
@@ -293,7 +395,7 @@ export default function Studio() {
   if (!me) return (<div className="so">Loading...</div>);
   if (!session) return (<div className="so"><div className="card"><h1>Signed out</h1><p className="sub">Your session has ended.</p><button className="go" onClick={() => setSession(true)}>Sign in again</button></div></div>);
 
-  return (<div data-dark={dark ? 1 : 0}>
+  return (<div data-dark={dark ? 1 : 0} style={{ fontFamily: "Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" }}>
     <div className="banner">★ New tools added: <b>UGC Video</b> &amp; more — <a href="#">Explore all tools</a> · Upgrade your plan — <a href="#">See pricing →</a></div>
     <div className="app" style={{ ["--sw" as string]: slim ? "64px" : "186px" }}>
       <aside className="side">
@@ -312,6 +414,7 @@ export default function Studio() {
         <main className="main">
           {me.maintenance?.on && <div className="card warn" role="status"><b>Maintenance</b>{me.maintenance.message}</div>}
           {new Date(me.expires_at).getTime() - Date.now() < 3 * 864e5 && <div className="card warn" role="status"><b>{me.is_trial ? "Your free trial ends soon" : "Your package ends soon"}</b>Valid until {new Date(me.expires_at).toLocaleDateString("en-GB", { timeZone: "Asia/Karachi", day: "2-digit", month: "short", year: "numeric" })}. <a href={"https://wa.me/923497845690?text=" + encodeURIComponent("Hi, I want to renew my OmniStudio account " + me.username)} target="_blank" rel="noopener noreferrer" style={{ color: "var(--blue)" }}>Renew on WhatsApp</a></div>}
+
           {page === "home" && <>
             <div className="hero"><i>✦ AI STUDIO</i><h1>Create Without Limits</h1><p>Generate stunning images and cinematic videos powered by Google&apos;s latest AI models</p>
               <button className="hb p" onClick={() => go("vgen")}>Generate Video</button><button className="hb" onClick={() => go("single")}>Generate Image</button></div>
@@ -335,22 +438,90 @@ export default function Studio() {
                 <div className="grid">{chars.map((c) => <div className="item" key={c.id}><div className="thumb" style={{ background: c.img ? `url(${c.img}) center/cover` : grad(c.hue) }}>{!c.img && c.name[0]}</div>
                   <div className="t">{c.name}<div>{c.desc || "No description"}</div></div></div>)}</div>}</div></div></>}
 
-          {tool?.kind === "video" && <><h1>{tool.name}</h1><p className="sub">Credit cost is per generated video (10).</p>
-            <div className="split"><div>{ModelPicker()}<div className="card"><h3>Configuration</h3>{Opts()}{Picker()}
-              <label>One prompt per line</label><textarea value={prompt} onChange={(e) => setPrompt(e.target.value)} placeholder={"A fox running through snow\nA city at night in the rain"} />
-              <small style={{ color: "var(--mute)" }}>{vList.length} {vList.length === 1 ? "video" : "separate videos"} will be created</small>
-              <div className="row"><Upload label="Start frame (optional)" value={start} onChange={setStart} /><Upload label="End frame (optional)" value={end} onChange={setEnd} /></div>
-              <button className="go" disabled={!vList.length || vList.length > 100} onClick={() => { addJobs(vList, tool.name); setPrompt(""); }}>{vList.length > 1 ? `Generate ${vList.length} videos` : "Generate Video"}</button></div></div>{Out()}</div></>}
+          {tool?.kind === "video" && (
+            <div style={{ maxWidth: 680, margin: "0 auto" }}>
+              <h1>{tool.name}</h1>
+              <p className="sub">Cost: {modelCredits} credits per generated video ({curModel}).</p>
+              <div className="card" style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+                {ModelPicker()}
+                {Opts()}
+                {Picker()}
+                <div>
+                  <label style={{ display: "block", marginBottom: 6, fontWeight: 600 }}>Prompts (One prompt per line)</label>
+                  <textarea
+                    style={{ width: "100%", minHeight: 160, boxSizing: "border-box", resize: "vertical", padding: 12, lineHeight: 1.5 }}
+                    value={prompt}
+                    onChange={(e) => setPrompt(e.target.value)}
+                    placeholder={"1. A fox running through snow\n2. A city at night in the rain"}
+                  />
+                  <small style={{ color: "var(--mute)", display: "block", marginTop: 4 }}>
+                    {parsedVideo.length} {parsedVideo.length === 1 ? "video" : "separate videos"} · {parsedVideo.length * modelCredits} total credits
+                  </small>
+                </div>
+                <div className="row">
+                  <Upload label="Start frame (optional)" value={start} onChange={setStart} />
+                  <Upload label="End frame (optional)" value={end} onChange={setEnd} />
+                </div>
+                <button
+                  className="go"
+                  style={{ width: "100%", marginTop: 6 }}
+                  disabled={!parsedVideo.length || parsedVideo.length > 100}
+                  onClick={() => { addJobs(parsedVideo, tool.name); setPrompt(""); }}
+                >
+                  {parsedVideo.length > 1 ? `Generate ${parsedVideo.length} Videos (${parsedVideo.length * modelCredits} Credits)` : `Generate Video (${modelCredits} Credits)`}
+                </button>
+              </div>
+            </div>
+          )}
 
-          {tool?.kind === "bulk" && <><h1>{tool.name}</h1><p className="sub">One prompt per line, up to 100. Every result stays a separate file.</p>
-            {ModelPicker()}<div className="card">{Opts()}{Picker()}<label>One prompt per line</label>
-              <textarea style={{ minHeight: 200 }} value={bulk} placeholder={"A fox running through snow\nA city at night in the rain\nA lighthouse in a storm"} onChange={(e) => setBulk(e.target.value)} />
-              {lines.length > 0 && <div className="pv"><b>{lines.length} separate videos · {lines.length * 10} credits</b>{lines.slice(0, 5).map((l, i) => <div key={i}>{i + 1}. {l}</div>)}{lines.length > 5 && <div>+ {lines.length - 5} more</div>}</div>}
-              <button className="go" disabled={!lines.length || lines.length > 100} onClick={() => { addJobs(lines, tool.name); setBulk(""); }}>{lines.length > 100 ? "Maximum 100 lines" : `Generate ${lines.length} separate videos`}</button></div></>}
+          {tool?.kind === "bulk" && (
+            <div style={{ maxWidth: 680, margin: "0 auto" }}>
+              <h1>{tool.name}</h1>
+              <p className="sub">Enter one prompt per line (up to 100). Prefix numbers like &quot;1. Prompt&quot; are preserved.</p>
+              <div className="card" style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+                {ModelPicker()}
+                {Opts()}
+                {Picker()}
+                <div>
+                  <label style={{ display: "block", marginBottom: 6, fontWeight: 600 }}>Prompts List (One per line)</label>
+                  <textarea
+                    style={{ width: "100%", minHeight: 220, boxSizing: "border-box", resize: "vertical", padding: 12, lineHeight: 1.5, overflowWrap: "break-word" }}
+                    value={bulk}
+                    placeholder={"1. A fox running through snow\n2. A city at night in the rain\n3. A lighthouse in a storm"}
+                    onChange={(e) => setBulk(e.target.value)}
+                  />
+                </div>
+                {parsedBulk.length > 0 && (
+                  <div className="pv" style={{ padding: 12, borderRadius: 8, background: "rgba(128,128,128,0.08)", overflow: "hidden" }}>
+                    <div style={{ display: "flex", justifyContent: "space-between", marginBottom: 6 }}>
+                      <b>{parsedBulk.length} separate {isImageTool ? "images" : "videos"}</b>
+                      <b style={{ color: "var(--blue)" }}>{parsedBulk.length * modelCredits} credits total</b>
+                    </div>
+                    {parsedBulk.slice(0, 5).map((item, i) => (
+                      <div key={i} style={{ fontSize: 13, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
+                        <b>#{item.n}</b> — {item.prompt}
+                      </div>
+                    ))}
+                    {parsedBulk.length > 5 && <div style={{ fontSize: 12, color: "var(--mute)", marginTop: 4 }}>+ {parsedBulk.length - 5} more items</div>}
+                  </div>
+                )}
+                <button
+                  className="go"
+                  style={{ width: "100%", marginTop: 4 }}
+                  disabled={!parsedBulk.length || parsedBulk.length > 100}
+                  onClick={() => { addJobs(parsedBulk, tool.name); setBulk(""); }}
+                >
+                  {parsedBulk.length > 100
+                    ? "Maximum 100 lines allowed"
+                    : `Generate ${parsedBulk.length} ${isImageTool ? "Images" : "Videos"} (${parsedBulk.length * modelCredits} Credits)`}
+                </button>
+              </div>
+            </div>
+          )}
 
           {tool?.kind === "generic" && <><h1>{tool.name}</h1><p className="sub">{tool.sub}</p>
             <div className="split"><div>{showModel && ModelPicker()}<div className="card"><h3>Configuration</h3><label>{tool.input}</label><textarea value={prompt} onChange={(e) => setPrompt(e.target.value)} />
-              <button className="go" disabled={!prompt.trim()} onClick={() => { addJobs([prompt.trim()], tool.name); setPrompt(""); }}>Run</button></div></div>{Out()}</div></>}
+              <button className="go" disabled={!prompt.trim()} onClick={() => { addJobs([{ n: nextNo, prompt: prompt.trim() }], tool.name); setPrompt(""); }}>Run</button></div></div>{Out()}</div></>}
 
           {page === "history" && <><h1>Generation History</h1><p className="sub">Your generations are kept for 48 hours, then deleted automatically.</p>
             {hist.length === 0 ? <div className="empty">No generations in the last 48 hours</div> : <div className="card" style={{ padding: 0 }}>{hist.map((j) => { const st = j.progress < 100 ? "Running" : j.fail ? "Failed" : "Ready"; return <div className="hrow" key={j.id}>
@@ -369,37 +540,38 @@ export default function Studio() {
               <ul className="pfeat"><li>{p.credits.toLocaleString("en-US")} Monthly Credits</li><li>Upto {Math.floor(p.credits / JOB_COST).toLocaleString("en-US")} Scenes / Month</li>
                 <li>Upto {Math.floor(p.credits / JOB_COST).toLocaleString("en-US")} Images / Month</li><li>{p.bulk} Bulk Videos at a time</li>{p.features.map((f) => <li key={f}>{f}</li>)}</ul>
               <div className="pbox"><div className="pbh">MODELS</div>
-                {[...MODELS.video.slice(0, 3).map((m) => [m.name, `${JOB_COST} credit / video`]), ...MODELS.image.slice(0, 2).map((m) => [m.name, `${JOB_COST} credit / image`])].map(([n, t]) =>
+                {[...MODELS.video.slice(0, 3).map((m) => [m.name, `${m.credits} credits / video`]), ...MODELS.image.slice(0, 2).map((m) => [m.name, `${m.credits} credits / image`])].map(([n, t]) =>
                   <div className="pbr" key={n}><span>{n}</span><em>{t}</em></div>)}</div></div>)}</div>
-            <p className="hint">Prices and credits are sample values, edit PLANS in the code. Failed generations are refunded automatically. The bulk limit shown per plan is not enforced yet.</p></>}
+            <p className="hint">Prices and credits are sample values, edit PLANS in the code. Failed generations are refunded automatically.</p></>}
 
           {page === "jobs" && <><h1>My Jobs</h1><p className="sub">{running} running · {doneList.length} finished{failedList.length > 0 && ` · ${failedList.length} failed`}</p>
             {failedList.length > 0 && <div className="card warn"><b>Skipped: {failedList.map((j) => `Video ${j.n}`).join(", ")}</b>
               <div>These numbers will be missing from your download. Edit the prompt below and regenerate; the file keeps its original number.</div></div>}
-            <div className="card"><h3>Download</h3>
-              <fieldset className="fs"><legend>How should downloaded files be numbered? <b>Choose one</b></legend>
-                <label className="opt"><input type="radio" name="nm" checked={nameMode === "prompt"} onChange={() => setNameMode("prompt")} /><span><b>By prompt number</b><small>Video 2, Video 3... every file keeps its real prompt number. A skipped prompt leaves a gap.</small></span></label>
-                <label className="opt"><input type="radio" name="nm" checked={nameMode === "seq"} onChange={() => setNameMode("seq")} /><span><b>By video sequence</b><small>Video 1, Video 2... files are renumbered in the order you download them.</small></span></label></fieldset>
+            <div className="card"><h3>Download Files</h3>
+              <fieldset className="fs"><legend>File naming format</legend>
+                <label className="opt"><input type="radio" name="nm" checked={nameMode === "prompt"} onChange={() => setNameMode("prompt")} /><span><b>By prompt number</b><small>Video 2, Video 3... keeps original prompt number (gaps stay if skipped).</small></span></label>
+                <label className="opt"><input type="radio" name="nm" checked={nameMode === "seq"} onChange={() => setNameMode("seq")} /><span><b>By video sequence</b><small>Video 1, Video 2... numbered sequentially in download order.</small></span></label></fieldset>
               <div className="row" style={{ alignItems: "end", marginTop: 8 }}><div><label>Select by prompt number (e.g. 2-5, 8)</label><input value={rangeText} placeholder="2-5, 8" onChange={(e) => setRangeText(e.target.value)} /></div>
                 <div style={{ flex: "none" }}><button className="ghost" style={{ height: 38 }} onClick={() => { const nums = parseNumbers(rangeText); setJobs((js) => js.map((x) => ({ ...x, sel: nums.has(x.n) }))); }}>Select</button></div></div>
-              {nameMode === "" && <p className="hint">Choose a numbering option above to enable downloads.</p>}
-              {nameMode === "prompt" && dlList.length > 0 && <p className="hint">Will download: {dlList.slice(0, 6).map(nameFor).join(", ")}{dlList.length > 6 ? " ..." : ""}{gaps.length > 0 && <><br />Not included: {gaps.map((n) => `Video ${n}`).join(", ")}. The numbers of the other files stay the same.</>}</p>}
-              {nameMode === "seq" && dlList.length > 0 && <p className="hint">Will download: {dlList.slice(0, 6).map(nameFor).join(", ")}{dlList.length > 6 ? " ..." : ""}<br />These names are renumbered and will not match prompt numbers.</p>}
+              {nameMode === "prompt" && dlList.length > 0 && <p className="hint">Preview: {dlList.slice(0, 6).map(nameFor).join(", ")}{dlList.length > 6 ? " ..." : ""}{gaps.length > 0 && <><br />Skipped/missing: {gaps.map((n) => `Video ${n}`).join(", ")} (numbers will not shift).</>}</p>}
+              {nameMode === "seq" && dlList.length > 0 && <p className="hint">Preview: {dlList.slice(0, 6).map(nameFor).join(", ")}{dlList.length > 6 ? " ..." : ""}</p>}
               <div className="bar2" style={{ marginTop: 12 }}>
-                <button className="go" style={{ marginTop: 0 }} disabled={!nameMode || !dlList.length || zipping} onClick={downloadZip}>{zipping ? "Preparing ZIP..." : `Download ZIP (${dlList.length})`}</button>
+                <button className="go" style={{ marginTop: 0 }} disabled={!nameMode || !dlList.length || downloadingAll} onClick={downloadAllDirect}>
+                  {downloadingAll ? "Downloading..." : `Download All (${dlList.length})`}
+                </button>
                 <button className="ghost" onClick={() => setJobs((j) => j.map((x) => ({ ...x, sel: true })))}>Select all</button>
                 <button className="ghost" onClick={() => setJobs((j) => j.map((x) => ({ ...x, sel: false })))}>Deselect all</button>
                 <button className="ghost" onClick={() => { setJobs([]); setNextNo(1); }}>Clear all</button></div>
-              <small style={{ color: "var(--mute)" }}>{chosen.length ? `${chosen.length} selected` : "Nothing selected: ZIP includes all finished videos"}</small></div>
+              <small style={{ color: "var(--mute)" }}>{chosen.length ? `${chosen.length} selected` : "Nothing selected: Download All saves all finished files individually"}</small></div>
             {jobs.length === 0 ? <div className="empty">No jobs yet</div> : <div className="grid">{ordered.map((j) => { const failed = j.progress >= 100 && j.fail; return <div className="item" key={j.id}>
               <div className="thumb" style={{ background: failed ? "#a3262a" : grad(j.hue), opacity: j.progress < 100 ? .55 : 1 }}>{failed ? "Failed" : j.progress < 100 ? `${Math.floor(j.progress)}%` : "Ready"}</div>
               <div className="t"><label style={{ display: "flex", gap: 6, margin: 0, color: "var(--ink)" }}><input type="checkbox" style={{ width: "auto" }} disabled={!isDone(j)} checked={j.sel && isDone(j)} onChange={() => setJobs((js) => js.map((x) => x.id === j.id ? { ...x, sel: !x.sel } : x))} /><b>Video {j.n}</b></label>
-                <div>{j.model} · {j.prompt}</div>
+                <div style={{ wordBreak: "break-word" }}>{j.model} · {j.prompt}</div>
                 {j.progress < 100 && <div className="bar"><i style={{ width: j.progress + "%" }} /></div>}
                 {failed && <><div style={{ color: "#e5484d", whiteSpace: "normal" }}>Blocked by content policy. Edit and regenerate.</div>
                   <input style={{ marginTop: 6 }} value={j.edit ?? j.prompt} onChange={(e) => setJobs((js) => js.map((x) => x.id === j.id ? { ...x, edit: e.target.value } : x))} />
                   <button className="ghost" style={{ marginTop: 6, padding: "3px 10px" }} onClick={() => regenerate(j)}>Regenerate Video {j.n}</button></>}
-                {isDone(j) && <button className="ghost" style={{ marginTop: 6, padding: "3px 10px" }} disabled={!nameMode} title={nameMode ? "" : "Choose a numbering option first"} onClick={() => downloadOne(j)}>Download</button>}</div></div>; })}</div>}</>}
+                {isDone(j) && <button className="ghost" style={{ marginTop: 6, padding: "3px 10px" }} disabled={!nameMode} onClick={() => downloadOne(j)}>Download ({nameFor(j)})</button>}</div></div>; })}</div>}</>}
         </main></div>
     <a className="wa" href="https://wa.me/923497845690" target="_blank" rel="noopener noreferrer" aria-label="Chat with us on WhatsApp" title="Chat on WhatsApp">
       <svg width="28" height="28" viewBox="0 0 24 24" fill="#fff" aria-hidden="true"><path d="M12 2a10 10 0 0 0-8.6 15.1L2 22l5-1.3A10 10 0 1 0 12 2zm0 18.2c-1.5 0-3-.4-4.2-1.2l-.3-.2-3 .8.8-2.9-.2-.3A8.2 8.2 0 1 1 12 20.200zm4.5-6.1c-.2-.1-1.500-.7-1.700-.8-.2-.1-.4-.1-.6.1l-.8 1c-.1.200-.3.200-.5.100-1.300-.6-2.200-1.200-3-2.700-.2-.4.2-.4.600-1.200.1-.2 0-.3 0-.4l-.8-1.800c-.2-.5-.4-.4-.6-.4h-.5c-.2 0-.4.1-.7.3-.2.300-.9.900-.9 2.200s.9 2.500 1 2.700c.1.200 1.800 2.800 4.400 3.900 1.600.7 2.300.7 3.100.6.500-.1 1.500-.6 1.700-1.200.2-.6.2-1.100.2-1.200-.1-.1-.3-.2-.5-.3z"/></svg>
