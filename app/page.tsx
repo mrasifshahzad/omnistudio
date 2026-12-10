@@ -5,6 +5,7 @@ import { useState, useEffect, useRef } from "react";
 const DEMO = true;                 // set to false once real video URLs exist
 const EXT = DEMO ? "txt" : "mp4";  // demo files are text placeholders, not real video
 const JOB_COST = 10;               // default credits per generated video/image
+const BATCH_CONCURRENCY = 5;       // generate 5 videos at a time in bulk
 
 const MODELS = {
   video: [
@@ -39,18 +40,6 @@ const TITLES: Record<string, string> = { home: "Home", jobs: "My Jobs", history:
 const leftLabel = (ms: number) => { const m = Math.max(0, Math.floor(ms / 60000)); return m >= 60 ? `${Math.floor(m / 60)}h ${m % 60}m` : `${m}m`; };
 const fileName = (n: number) => `Video ${n}.${EXT}`;
 
-/** "2-5, 8" -> {2,3,4,5,8} */
-const parseNumbers = (t: string) => {
-  const out = new Set<number>();
-  for (const p of t.split(/[,\s]+/).filter(Boolean)) {
-    const m = p.match(/^(\d+)(?:-(\d+))?$/);
-    if (!m) continue;
-    const a = +m[1], b = m[2] ? +m[2] : a;
-    for (let i = Math.min(a, b); i <= Math.max(a, b) && i <= 10000; i++) out.add(i);
-  }
-  return out;
-};
-
 /** Parses lines and preserves explicit leading numbers (e.g. "1. Prompt" or "4) Prompt") */
 const parsePromptLines = (text: string, fallbackStart: number) => {
   const rawLines = text.split("\n").map((l) => l.trim()).filter(Boolean);
@@ -68,6 +57,32 @@ const parsePromptLines = (text: string, fallbackStart: number) => {
 };
 
 const DEMO_FAIL = /\b(violation|blocked)\b/i;
+
+// ---- dependency-free ZIP writer ----
+const CRC_TABLE = (() => { const t: number[] = []; for (let n = 0; n < 256; n++) { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1; t[n] = c >>> 0; } return t; })();
+const crc32 = (b: Uint8Array) => { let c = 0xffffffff; for (let i = 0; i < b.length; i++) c = CRC_TABLE[(c ^ b[i]) & 255] ^ (c >>> 8); return (c ^ 0xffffffff) >>> 0; };
+
+function makeZipBytes(files: { name: string; data: Uint8Array }[]): Uint8Array[] {
+  const enc = new TextEncoder(); const out: Uint8Array[] = []; const cen: Uint8Array[] = []; let off = 0;
+  for (const f of files) {
+    const nm = enc.encode(f.name), crc = crc32(f.data), size = f.data.length;
+    const l = new DataView(new ArrayBuffer(30));
+    l.setUint32(0, 0x04034b50, true); l.setUint16(4, 20, true); l.setUint16(6, 0x0800, true); l.setUint16(12, 0x21, true);
+    l.setUint32(14, crc, true); l.setUint32(18, size, true); l.setUint32(22, size, true); l.setUint16(26, nm.length, true);
+    out.push(new Uint8Array(l.buffer), nm, f.data);
+    const c = new DataView(new ArrayBuffer(46));
+    c.setUint32(0, 0x02014b50, true); c.setUint16(4, 20, true); c.setUint16(6, 20, true); c.setUint16(8, 0x0800, true); c.setUint16(14, 0x21, true);
+    c.setUint32(16, crc, true); c.setUint32(20, size, true); c.setUint32(24, size, true); c.setUint16(28, nm.length, true); c.setUint32(42, off, true);
+    cen.push(new Uint8Array(c.buffer), nm);
+    off += 30 + nm.length + size;
+  }
+  const e = new DataView(new ArrayBuffer(22));
+  e.setUint32(0, 0x06054b50, true); e.setUint16(8, files.length, true); e.setUint16(10, files.length, true);
+  e.setUint32(12, cen.reduce((a, p) => a + p.length, 0), true); e.setUint32(16, off, true);
+  return [...out, ...cen, new Uint8Array(e.buffer)];
+}
+const makeZip = (files: { name: string; data: Uint8Array }[]) =>
+  new Blob(makeZipBytes(files) as BlobPart[], { type: "application/zip" });
 
 /** Replace with a real fetch(job.url) once the backend returns video files. */
 const getAsset = async (j: { prompt: string; model: string }) =>
@@ -183,8 +198,8 @@ function ModelDropdown({ models, value, onChange, unit = "video" }: { models: { 
   }, [open]);
   const selected = models.find((m) => m.name === value) ?? models[0];
   return (<div className="dd" ref={box} style={{ width: "100%" }}>
-    <button type="button" className="dd-btn" style={{ width: "100%", display: "flex", justifyContent: "space-between", alignItems: "center" }} aria-haspopup="listbox" aria-expanded={open} onClick={() => setOpen(!open)}>
-      <span><b>{selected.name}</b> <small style={{ color: "var(--mute)", marginLeft: 6 }}>({selected.credits} credits / {unit})</small></span>
+    <button type="button" className="dd-btn" style={{ width: "100%", height: 46, padding: "0 16px", display: "flex", justifyContent: "space-between", alignItems: "center", fontSize: 14.5 }} aria-haspopup="listbox" aria-expanded={open} onClick={() => setOpen(!open)}>
+      <span><b>{selected.name}</b> <span style={{ color: "var(--mute)", marginLeft: 4 }}>({selected.credits} credits / {unit})</span></span>
       <span aria-hidden="true">▾</span>
     </button>
     {open && <ul className="dd-list" role="listbox" style={{ width: "100%" }}>{models.map((m) => <li key={m.name} role="option" aria-selected={m.name === value}>
@@ -206,12 +221,30 @@ export default function Studio() {
   const [cName, setCName] = useState(""); const [cDesc, setCDesc] = useState(""); const [cImg, setCImg] = useState<string>();
   const [prompt, setPrompt] = useState(""); const [start, setStart] = useState<string>(); const [end, setEnd] = useState<string>();
   const [bulk, setBulk] = useState(""); const [model, setModel] = useState(""); const [nextNo, setNextNo] = useState(1);
+  const [zipping, setZipping] = useState(false);
   const [downloadingAll, setDownloadingAll] = useState(false);
-  const [nameMode, setNameMode] = useState<"" | "prompt" | "seq">("prompt"); const [rangeText, setRangeText] = useState("");
+  const [retryingAll, setRetryingAll] = useState(false);
+  const [nameMode, setNameMode] = useState<"" | "prompt" | "seq">("prompt");
   const [session, setSession] = useState(true); const [loaded, setLoaded] = useState(false); const [now, setNow] = useState(0);
   const [aspect, setAspect] = useState("16:9"); const [res, setRes] = useState("720p"); const [dur, setDur] = useState("8");
 
-  useEffect(() => { const t = setInterval(() => setJobs((js) => !js.some((j) => j.progress < 100) ? js : js.map((j) => j.progress < 100 ? { ...j, progress: Math.min(100, j.progress + 4 + Math.random() * 8) } : j)), 600); return () => clearInterval(t); }, []);
+  // Process max 5 jobs concurrently (5-by-5 batch execution)
+  useEffect(() => {
+    const t = setInterval(() => {
+      setJobs((js) => {
+        const pending = js.filter((j) => j.progress < 100);
+        if (!pending.length) return js;
+        const activeIds = new Set(pending.slice(0, BATCH_CONCURRENCY).map((j) => j.id));
+        return js.map((j) =>
+          activeIds.has(j.id)
+            ? { ...j, progress: Math.min(100, j.progress + 5 + Math.random() * 9) }
+            : j
+        );
+      });
+    }, 600);
+    return () => clearInterval(t);
+  }, []);
+
   useEffect(() => { document.documentElement.dataset.dark = dark ? "1" : "0"; }, [dark]);
   useEffect(() => {
     fetch("/api/auth/me").then(async (r) => {
@@ -257,12 +290,26 @@ export default function Studio() {
   const chosen = doneList.filter((j) => j.sel);
   const dlList = chosen.length ? chosen : doneList;
 
+  // Identify which jobs are currently in the active 5-video batch vs queued
+  const pendingIds = ordered.filter((j) => j.progress < 100).map((j) => j.id);
+  const activeBatchSet = new Set(pendingIds.slice(0, BATCH_CONCURRENCY));
+
   // prompt = real prompt number (gaps stay); seq = 1..k in download order.
   const nameFor = (j: Job) => fileName(nameMode === "seq" ? dlList.indexOf(j) + 1 : j.n);
   const maxN = dlList.reduce((m, j) => Math.max(m, j.n), 0);
   const gaps = Array.from({ length: maxN }, (_, i) => i + 1).filter((n) => !dlList.some((j) => j.n === n));
 
-  // Direct sequential file downloads (no ZIP)
+  const downloadZip = async () => {
+    if (!nameMode || !dlList.length) return;
+    setZipping(true);
+    try {
+      const files = await Promise.all(dlList.map(async (j) => ({ name: nameFor(j), data: await getAsset(j) })));
+      save(makeZip(files), "omnistudio-videos.zip");
+    } finally {
+      setZipping(false);
+    }
+  };
+
   const downloadAllDirect = async () => {
     if (!nameMode || !dlList.length) return;
     setDownloadingAll(true);
@@ -270,7 +317,7 @@ export default function Studio() {
       for (const j of dlList) {
         const data = await getAsset(j);
         save(new Blob([data as BlobPart]), nameFor(j));
-        await new Promise((r) => setTimeout(r, 250)); // slight delay so browser allows multiple files
+        await new Promise((r) => setTimeout(r, 250));
       }
     } finally {
       setDownloadingAll(false);
@@ -307,6 +354,25 @@ export default function Studio() {
     setJobs((js) => js.map((x) => x.id === j.id ? { ...x, prompt: p, edit: undefined, progress: 0, fail: DEMO_FAIL.test(p), refunded: false, hue: hue(p) } : x));
   };
 
+  // One-click retry all failed videos
+  const regenerateAllFailed = async () => {
+    if (!failedList.length) return;
+    setRetryingAll(true);
+    try {
+      if (!(await charge(failedList.length, "regenerate_bulk", failedList[0].model))) return;
+      const failIds = new Set(failedList.map((f) => f.id));
+      setJobs((js) =>
+        js.map((x) => {
+          if (!failIds.has(x.id)) return x;
+          const p = (x.edit ?? x.prompt).trim() || x.prompt;
+          return { ...x, prompt: p, edit: undefined, progress: 0, fail: DEMO_FAIL.test(p), refunded: false, hue: hue(p) };
+        })
+      );
+    } finally {
+      setRetryingAll(false);
+    }
+  };
+
   const go = (id: string) => { setPage(id); setPrompt(""); };
 
   const addJobs = async (items: { n: number; prompt: string }[], kind: string) => {
@@ -334,11 +400,27 @@ export default function Studio() {
     setPage("jobs");
   };
 
+  const inputStyle: React.CSSProperties = {
+    width: "100%",
+    height: 46,
+    padding: "0 16px",
+    fontSize: 14.5,
+    borderRadius: 8,
+    boxSizing: "border-box",
+  };
+
+  const labelStyle: React.CSSProperties = {
+    display: "block",
+    marginBottom: 8,
+    fontWeight: 600,
+    fontSize: 14,
+  };
+
   const Picker = () => (
-    <div style={{ marginTop: 12 }}>
-      <label style={{ display: "block", marginBottom: 6, fontWeight: 600 }}>Characters in this scene</label>
+    <div>
+      <label style={labelStyle}>Characters in this scene</label>
       {chars.length === 0 && <span style={{ color: "var(--mute)", fontSize: 13 }}>No characters yet. Add some in Char Consistency.</span>}
-      <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+      <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
         {chars.map((c) => (
           <button type="button" key={c.id} className={"chip" + (picked.includes(c.id) ? " on" : "")} onClick={() => setPicked((p) => p.includes(c.id) ? p.filter((x) => x !== c.id) : [...p, c.id])}>
             {c.name}
@@ -349,26 +431,26 @@ export default function Studio() {
   );
 
   const Opts = () => (
-    <div style={{ display: "flex", flexDirection: "column", gap: 12, marginTop: 12 }}>
+    <div style={{ display: "flex", flexDirection: "column", gap: 18 }}>
       <div>
-        <label style={{ display: "block", marginBottom: 4, fontWeight: 600 }}>Aspect Ratio</label>
-        <select style={{ width: "100%" }} value={aspect} onChange={(e) => setAspect(e.target.value)}>
-          <option value="16:9">16:9 (Landscape / YouTube)</option>
-          <option value="9:16">9:16 (Vertical / Shorts / TikTok)</option>
-          <option value="1:1">1:1 (Square)</option>
+        <label style={labelStyle}>Aspect Ratio</label>
+        <select style={inputStyle} value={aspect} onChange={(e) => setAspect(e.target.value)}>
+          <option value="16:9">Landscape 16:9</option>
+          <option value="9:16">Portrait 9:16</option>
+          <option value="1:1">Square 1:1</option>
         </select>
       </div>
       <div>
-        <label style={{ display: "block", marginBottom: 4, fontWeight: 600 }}>Resolution</label>
-        <select style={{ width: "100%" }} value={res} onChange={(e) => setRes(e.target.value)}>
+        <label style={labelStyle}>Resolution</label>
+        <select style={inputStyle} value={res} onChange={(e) => setRes(e.target.value)}>
           <option value="720p">720p HD</option>
           <option value="1080p">1080p Full HD</option>
         </select>
       </div>
       {!isImageTool && (
         <div>
-          <label style={{ display: "block", marginBottom: 4, fontWeight: 600 }}>Duration</label>
-          <select style={{ width: "100%" }} value={dur} onChange={(e) => setDur(e.target.value)}>
+          <label style={labelStyle}>Duration</label>
+          <select style={inputStyle} value={dur} onChange={(e) => setDur(e.target.value)}>
             <option value="8">8 seconds</option>
             <option value="10">10 seconds</option>
             <option value="15">15 seconds</option>
@@ -379,8 +461,8 @@ export default function Studio() {
   );
 
   const ModelPicker = () => (
-    <div style={{ display: "flex", flexDirection: "column", gap: 6, marginBottom: 14 }}>
-      <label style={{ fontWeight: 600, fontSize: 13 }}>AI Model &amp; Credit Cost</label>
+    <div>
+      <label style={labelStyle}>Model</label>
       <ModelDropdown models={models} value={curModel} onChange={setModel} unit={isImageTool ? "image" : "video"} />
     </div>
   );
@@ -395,7 +477,7 @@ export default function Studio() {
   if (!me) return (<div className="so">Loading...</div>);
   if (!session) return (<div className="so"><div className="card"><h1>Signed out</h1><p className="sub">Your session has ended.</p><button className="go" onClick={() => setSession(true)}>Sign in again</button></div></div>);
 
-  return (<div data-dark={dark ? 1 : 0} style={{ fontFamily: "Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" }}>
+  return (<div data-dark={dark ? 1 : 0} style={{ fontFamily: "'Plus Jakarta Sans', 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif", letterSpacing: "-0.015em" }}>
     <div className="banner">★ New tools added: <b>UGC Video</b> &amp; more — <a href="#">Explore all tools</a> · Upgrade your plan — <a href="#">See pricing →</a></div>
     <div className="app" style={{ ["--sw" as string]: slim ? "64px" : "186px" }}>
       <aside className="side">
@@ -439,24 +521,26 @@ export default function Studio() {
                   <div className="t">{c.name}<div>{c.desc || "No description"}</div></div></div>)}</div>}</div></div></>}
 
           {tool?.kind === "video" && (
-            <div style={{ maxWidth: 680, margin: "0 auto" }}>
-              <h1>{tool.name}</h1>
-              <p className="sub">Cost: {modelCredits} credits per generated video ({curModel}).</p>
-              <div className="card" style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+            <div style={{ width: "100%", maxWidth: 1080, margin: "0 auto", padding: "12px 20px", boxSizing: "border-box" }}>
+              <h1 style={{ fontSize: 30, fontWeight: 700, marginBottom: 4 }}>{tool.name}</h1>
+              <p className="sub" style={{ marginBottom: 22 }}>Cost: {modelCredits} credits per generated video ({curModel}).</p>
+              <div className="card" style={{ display: "flex", flexDirection: "column", gap: 20, padding: 28, borderRadius: 12 }}>
                 {ModelPicker()}
                 {Opts()}
                 {Picker()}
                 <div>
-                  <label style={{ display: "block", marginBottom: 6, fontWeight: 600 }}>Prompts (One prompt per line)</label>
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 8 }}>
+                    <label style={{ fontWeight: 600, fontSize: 14, margin: 0 }}>Prompts (one per line)</label>
+                    <small style={{ color: "var(--mute)", fontSize: 13 }}>
+                      {parsedVideo.length} / 100 prompts
+                    </small>
+                  </div>
                   <textarea
-                    style={{ width: "100%", minHeight: 160, boxSizing: "border-box", resize: "vertical", padding: 12, lineHeight: 1.5 }}
+                    style={{ width: "100%", minHeight: 220, boxSizing: "border-box", resize: "vertical", padding: 14, fontSize: 14.5, lineHeight: 1.65, borderRadius: 8 }}
                     value={prompt}
                     onChange={(e) => setPrompt(e.target.value)}
                     placeholder={"1. A fox running through snow\n2. A city at night in the rain"}
                   />
-                  <small style={{ color: "var(--mute)", display: "block", marginTop: 4 }}>
-                    {parsedVideo.length} {parsedVideo.length === 1 ? "video" : "separate videos"} · {parsedVideo.length * modelCredits} total credits
-                  </small>
                 </div>
                 <div className="row">
                   <Upload label="Start frame (optional)" value={start} onChange={setStart} />
@@ -464,56 +548,47 @@ export default function Studio() {
                 </div>
                 <button
                   className="go"
-                  style={{ width: "100%", marginTop: 6 }}
+                  style={{ width: "100%", height: 48, fontSize: 15, fontWeight: 600, borderRadius: 8, marginTop: 4 }}
                   disabled={!parsedVideo.length || parsedVideo.length > 100}
                   onClick={() => { addJobs(parsedVideo, tool.name); setPrompt(""); }}
                 >
-                  {parsedVideo.length > 1 ? `Generate ${parsedVideo.length} Videos (${parsedVideo.length * modelCredits} Credits)` : `Generate Video (${modelCredits} Credits)`}
+                  {parsedVideo.length > 1 ? `✦ Start All Generations (${parsedVideo.length} Videos)` : `✦ Generate Video`}
                 </button>
               </div>
             </div>
           )}
 
           {tool?.kind === "bulk" && (
-            <div style={{ maxWidth: 680, margin: "0 auto" }}>
-              <h1>{tool.name}</h1>
-              <p className="sub">Enter one prompt per line (up to 100). Prefix numbers like &quot;1. Prompt&quot; are preserved.</p>
-              <div className="card" style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+            <div style={{ width: "100%", maxWidth: 1080, margin: "0 auto", padding: "12px 20px", boxSizing: "border-box" }}>
+              <h1 style={{ fontSize: 30, fontWeight: 700, marginBottom: 4 }}>{tool.name === "Batch Video" ? "Batch Video Generation" : tool.name}</h1>
+              <p className="sub" style={{ marginBottom: 22 }}>Paste unlimited video prompts (one per line). Processed 5 at a time.</p>
+              <div className="card" style={{ display: "flex", flexDirection: "column", gap: 20, padding: 28, borderRadius: 12 }}>
                 {ModelPicker()}
                 {Opts()}
                 {Picker()}
                 <div>
-                  <label style={{ display: "block", marginBottom: 6, fontWeight: 600 }}>Prompts List (One per line)</label>
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 8 }}>
+                    <label style={{ fontWeight: 600, fontSize: 14, margin: 0 }}>Prompts (one per line)</label>
+                    <small style={{ color: "var(--mute)", fontSize: 13 }}>
+                      {parsedBulk.length} / 100 prompts
+                    </small>
+                  </div>
                   <textarea
-                    style={{ width: "100%", minHeight: 220, boxSizing: "border-box", resize: "vertical", padding: 12, lineHeight: 1.5, overflowWrap: "break-word" }}
+                    style={{ width: "100%", minHeight: 300, boxSizing: "border-box", resize: "vertical", padding: 14, fontSize: 14.5, lineHeight: 1.65, borderRadius: 8, overflowWrap: "break-word" }}
                     value={bulk}
                     placeholder={"1. A fox running through snow\n2. A city at night in the rain\n3. A lighthouse in a storm"}
                     onChange={(e) => setBulk(e.target.value)}
                   />
                 </div>
-                {parsedBulk.length > 0 && (
-                  <div className="pv" style={{ padding: 12, borderRadius: 8, background: "rgba(128,128,128,0.08)", overflow: "hidden" }}>
-                    <div style={{ display: "flex", justifyContent: "space-between", marginBottom: 6 }}>
-                      <b>{parsedBulk.length} separate {isImageTool ? "images" : "videos"}</b>
-                      <b style={{ color: "var(--blue)" }}>{parsedBulk.length * modelCredits} credits total</b>
-                    </div>
-                    {parsedBulk.slice(0, 5).map((item, i) => (
-                      <div key={i} style={{ fontSize: 13, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
-                        <b>#{item.n}</b> — {item.prompt}
-                      </div>
-                    ))}
-                    {parsedBulk.length > 5 && <div style={{ fontSize: 12, color: "var(--mute)", marginTop: 4 }}>+ {parsedBulk.length - 5} more items</div>}
-                  </div>
-                )}
                 <button
                   className="go"
-                  style={{ width: "100%", marginTop: 4 }}
+                  style={{ width: "100%", height: 48, fontSize: 15, fontWeight: 600, borderRadius: 8, marginTop: 4 }}
                   disabled={!parsedBulk.length || parsedBulk.length > 100}
                   onClick={() => { addJobs(parsedBulk, tool.name); setBulk(""); }}
                 >
                   {parsedBulk.length > 100
-                    ? "Maximum 100 lines allowed"
-                    : `Generate ${parsedBulk.length} ${isImageTool ? "Images" : "Videos"} (${parsedBulk.length * modelCredits} Credits)`}
+                    ? "Maximum 100 prompts allowed"
+                    : `✦ Start All Generations (${parsedBulk.length} ${isImageTool ? "Images" : "Videos"})`}
                 </button>
               </div>
             </div>
@@ -544,34 +619,102 @@ export default function Studio() {
                   <div className="pbr" key={n}><span>{n}</span><em>{t}</em></div>)}</div></div>)}</div>
             <p className="hint">Prices and credits are sample values, edit PLANS in the code. Failed generations are refunded automatically.</p></>}
 
-          {page === "jobs" && <><h1>My Jobs</h1><p className="sub">{running} running · {doneList.length} finished{failedList.length > 0 && ` · ${failedList.length} failed`}</p>
-            {failedList.length > 0 && <div className="card warn"><b>Skipped: {failedList.map((j) => `Video ${j.n}`).join(", ")}</b>
-              <div>These numbers will be missing from your download. Edit the prompt below and regenerate; the file keeps its original number.</div></div>}
+          {page === "jobs" && <><h1>My Jobs</h1><p className="sub">{running} running (5 at a time) · {doneList.length} finished{failedList.length > 0 && ` · ${failedList.length} failed`}</p>
+            {failedList.length > 0 && (
+              <div className="card warn" style={{ border: "1px solid #e5484d", background: "rgba(229, 72, 77, 0.08)" }}>
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 10 }}>
+                  <div>
+                    <b style={{ color: "#e5484d" }}>Failed / Policy Violation: {failedList.map((j) => `Video ${j.n}`).join(", ")}</b>
+                    <div style={{ fontSize: 13 }}>You can edit prompts individually below or retry all failed videos in one click.</div>
+                  </div>
+                  <button
+                    className="go"
+                    style={{ marginTop: 0, background: "#e5484d", borderColor: "#e5484d" }}
+                    disabled={retryingAll}
+                    onClick={regenerateAllFailed}
+                  >
+                    {retryingAll ? "Retrying..." : `↻ Retry All Failed (${failedList.length})`}
+                  </button>
+                </div>
+              </div>
+            )}
             <div className="card"><h3>Download Files</h3>
               <fieldset className="fs"><legend>File naming format</legend>
                 <label className="opt"><input type="radio" name="nm" checked={nameMode === "prompt"} onChange={() => setNameMode("prompt")} /><span><b>By prompt number</b><small>Video 2, Video 3... keeps original prompt number (gaps stay if skipped).</small></span></label>
                 <label className="opt"><input type="radio" name="nm" checked={nameMode === "seq"} onChange={() => setNameMode("seq")} /><span><b>By video sequence</b><small>Video 1, Video 2... numbered sequentially in download order.</small></span></label></fieldset>
-              <div className="row" style={{ alignItems: "end", marginTop: 8 }}><div><label>Select by prompt number (e.g. 2-5, 8)</label><input value={rangeText} placeholder="2-5, 8" onChange={(e) => setRangeText(e.target.value)} /></div>
-                <div style={{ flex: "none" }}><button className="ghost" style={{ height: 38 }} onClick={() => { const nums = parseNumbers(rangeText); setJobs((js) => js.map((x) => ({ ...x, sel: nums.has(x.n) }))); }}>Select</button></div></div>
               {nameMode === "prompt" && dlList.length > 0 && <p className="hint">Preview: {dlList.slice(0, 6).map(nameFor).join(", ")}{dlList.length > 6 ? " ..." : ""}{gaps.length > 0 && <><br />Skipped/missing: {gaps.map((n) => `Video ${n}`).join(", ")} (numbers will not shift).</>}</p>}
               {nameMode === "seq" && dlList.length > 0 && <p className="hint">Preview: {dlList.slice(0, 6).map(nameFor).join(", ")}{dlList.length > 6 ? " ..." : ""}</p>}
-              <div className="bar2" style={{ marginTop: 12 }}>
-                <button className="go" style={{ marginTop: 0 }} disabled={!nameMode || !dlList.length || downloadingAll} onClick={downloadAllDirect}>
+              <div className="bar2" style={{ marginTop: 12, flexWrap: "wrap", gap: 8 }}>
+                <button className="go" style={{ marginTop: 0 }} disabled={!nameMode || !dlList.length || zipping} onClick={downloadZip}>
+                  {zipping ? "Preparing ZIP..." : `Download ZIP (${dlList.length})`}
+                </button>
+                <button className="ghost" style={{ height: 38, fontWeight: 600 }} disabled={!nameMode || !dlList.length || downloadingAll} onClick={downloadAllDirect}>
                   {downloadingAll ? "Downloading..." : `Download All (${dlList.length})`}
                 </button>
+                {failedList.length > 0 && (
+                  <button
+                    className="ghost"
+                    style={{ height: 38, fontWeight: 600, color: "#e5484d", borderColor: "#e5484d" }}
+                    disabled={retryingAll}
+                    onClick={regenerateAllFailed}
+                  >
+                    {retryingAll ? "Retrying..." : `↻ Regenerate Failed (${failedList.length})`}
+                  </button>
+                )}
                 <button className="ghost" onClick={() => setJobs((j) => j.map((x) => ({ ...x, sel: true })))}>Select all</button>
                 <button className="ghost" onClick={() => setJobs((j) => j.map((x) => ({ ...x, sel: false })))}>Deselect all</button>
                 <button className="ghost" onClick={() => { setJobs([]); setNextNo(1); }}>Clear all</button></div>
-              <small style={{ color: "var(--mute)" }}>{chosen.length ? `${chosen.length} selected` : "Nothing selected: Download All saves all finished files individually"}</small></div>
-            {jobs.length === 0 ? <div className="empty">No jobs yet</div> : <div className="grid">{ordered.map((j) => { const failed = j.progress >= 100 && j.fail; return <div className="item" key={j.id}>
-              <div className="thumb" style={{ background: failed ? "#a3262a" : grad(j.hue), opacity: j.progress < 100 ? .55 : 1 }}>{failed ? "Failed" : j.progress < 100 ? `${Math.floor(j.progress)}%` : "Ready"}</div>
-              <div className="t"><label style={{ display: "flex", gap: 6, margin: 0, color: "var(--ink)" }}><input type="checkbox" style={{ width: "auto" }} disabled={!isDone(j)} checked={j.sel && isDone(j)} onChange={() => setJobs((js) => js.map((x) => x.id === j.id ? { ...x, sel: !x.sel } : x))} /><b>Video {j.n}</b></label>
-                <div style={{ wordBreak: "break-word" }}>{j.model} · {j.prompt}</div>
-                {j.progress < 100 && <div className="bar"><i style={{ width: j.progress + "%" }} /></div>}
-                {failed && <><div style={{ color: "#e5484d", whiteSpace: "normal" }}>Blocked by content policy. Edit and regenerate.</div>
-                  <input style={{ marginTop: 6 }} value={j.edit ?? j.prompt} onChange={(e) => setJobs((js) => js.map((x) => x.id === j.id ? { ...x, edit: e.target.value } : x))} />
-                  <button className="ghost" style={{ marginTop: 6, padding: "3px 10px" }} onClick={() => regenerate(j)}>Regenerate Video {j.n}</button></>}
-                {isDone(j) && <button className="ghost" style={{ marginTop: 6, padding: "3px 10px" }} disabled={!nameMode} onClick={() => downloadOne(j)}>Download ({nameFor(j)})</button>}</div></div>; })}</div>}</>}
+              <small style={{ color: "var(--mute)" }}>{chosen.length ? `${chosen.length} selected` : "Nothing selected: applies to all finished files"}</small></div>
+            {jobs.length === 0 ? <div className="empty">No jobs yet</div> : <div className="grid">{ordered.map((j) => {
+              const failed = j.progress >= 100 && j.fail;
+              const isQueued = j.progress < 100 && !activeBatchSet.has(j.id);
+              return (
+                <div
+                  className="item"
+                  key={j.id}
+                  style={failed ? { border: "1.5px solid #e5484d", background: "rgba(229, 72, 77, 0.06)" } : undefined}
+                >
+                  <div
+                    className="thumb"
+                    style={{
+                      background: failed ? "#dc2626" : grad(j.hue),
+                      opacity: j.progress < 100 ? (isQueued ? 0.35 : 0.65) : 1,
+                    }}
+                  >
+                    {failed ? "Failed" : isQueued ? "Queued" : j.progress < 100 ? `${Math.floor(j.progress)}%` : "Ready"}
+                  </div>
+                  <div className="t">
+                    <label style={{ display: "flex", gap: 6, margin: 0, color: failed ? "#e5484d" : "var(--ink)" }}>
+                      <input type="checkbox" style={{ width: "auto" }} disabled={!isDone(j)} checked={j.sel && isDone(j)} onChange={() => setJobs((js) => js.map((x) => x.id === j.id ? { ...x, sel: !x.sel } : x))} />
+                      <b>Video {j.n}</b>
+                    </label>
+                    <div style={{ wordBreak: "break-word" }}>{j.model} · {j.prompt}</div>
+                    {j.progress < 100 && !isQueued && <div className="bar"><i style={{ width: j.progress + "%" }} /></div>}
+                    {isQueued && <small style={{ color: "var(--mute)" }}>Waiting in 5-video batch queue...</small>}
+                    {failed && (
+                      <>
+                        <div style={{ color: "#e5484d", fontWeight: 600, fontSize: 12.5, whiteSpace: "normal", marginTop: 4 }}>
+                          Failed / Policy violation. Edit prompt or retry:
+                        </div>
+                        <input
+                          style={{ marginTop: 6, borderColor: "#e5484d" }}
+                          value={j.edit ?? j.prompt}
+                          onChange={(e) => setJobs((js) => js.map((x) => x.id === j.id ? { ...x, edit: e.target.value } : x))}
+                        />
+                        <button
+                          className="ghost"
+                          style={{ marginTop: 6, padding: "4px 12px", color: "#fff", background: "#e5484d", borderColor: "#e5484d" }}
+                          onClick={() => regenerate(j)}
+                        >
+                          ↻ Retry Video {j.n}
+                        </button>
+                      </>
+                    )}
+                    {isDone(j) && <button className="ghost" style={{ marginTop: 6, padding: "3px 10px" }} disabled={!nameMode} onClick={() => downloadOne(j)}>Download ({nameFor(j)})</button>}
+                  </div>
+                </div>
+              );
+            })}</div>}</>}
         </main></div>
     <a className="wa" href="https://wa.me/923497845690" target="_blank" rel="noopener noreferrer" aria-label="Chat with us on WhatsApp" title="Chat on WhatsApp">
       <svg width="28" height="28" viewBox="0 0 24 24" fill="#fff" aria-hidden="true"><path d="M12 2a10 10 0 0 0-8.6 15.1L2 22l5-1.3A10 10 0 1 0 12 2zm0 18.2c-1.5 0-3-.4-4.2-1.2l-.3-.2-3 .8.8-2.9-.2-.3A8.2 8.2 0 1 1 12 20.200zm4.5-6.1c-.2-.1-1.500-.7-1.700-.8-.2-.1-.4-.1-.6.1l-.8 1c-.1.200-.3.200-.5.100-1.300-.6-2.200-1.200-3-2.700-.2-.4.2-.4.600-1.200.1-.2 0-.3 0-.4l-.8-1.800c-.2-.5-.4-.4-.6-.4h-.5c-.2 0-.4.1-.7.3-.2.300-.9.900-.9 2.200s.9 2.500 1 2.700c.1.200 1.800 2.800 4.400 3.900 1.600.7 2.300.7 3.100.6.500-.1 1.500-.6 1.700-1.200.2-.6.2-1.100.2-1.200-.1-.1-.3-.2-.5-.3z"/></svg>
