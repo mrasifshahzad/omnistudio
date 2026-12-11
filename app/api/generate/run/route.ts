@@ -2,13 +2,9 @@ import { requireClient } from "@/lib/auth";
 import { json, sameOrigin, safe } from "@/lib/http";
 
 const MODEL_MAP: Record<string, string> = {
-  "OmniFlash Fast": "veo-2.0-generate-001",
-  "Veo 3.1": "veo-3.0-generate-preview",
-  "Veo 3.1 Fast": "veo-3.0-fast-generate-preview",
-  "Veo 3": "veo-3.0-generate-preview",
-  "Imagen 4": "imagen-3.0-generate-002",
-  "Nano Banana 2": "imagen-3.0-fast-generate-001",
-  "GPT Image": "imagen-3.0-generate-002",
+  "Imagen 4": "google/gemini-2.5-flash-image-preview",
+  "Nano Banana 2": "google/gemini-2.5-flash-image-preview",
+  "GPT Image": "openai/gpt-5-image-mini",
 };
 
 async function POST_(req: Request) {
@@ -20,90 +16,64 @@ async function POST_(req: Request) {
 
   const apiKey = process.env.GEMINI_API_KEY;
   if (!apiKey) {
-    return json({ error: "GEMINI_API_KEY is missing in Vercel environment variables." }, 500);
+    return json({ error: "GEMINI_API_KEY (OpenRouter Key) is missing in Vercel environment variables." }, 500);
   }
 
   const b = await req.json().catch(() => ({}));
   const prompt = typeof b.prompt === "string" ? b.prompt.trim() : "";
   if (!prompt) return json({ error: "Prompt is required" }, 400);
 
-  const uiModel = typeof b.model === "string" ? b.model : "OmniFlash Fast";
-  const apiModel = MODEL_MAP[uiModel] || "veo-2.0-generate-001";
-  const aspectRatio = typeof b.aspect === "string" ? b.aspect : "16:9";
-  const isImage = apiModel.startsWith("imagen-");
+  const uiModel = typeof b.model === "string" ? b.model : "Imagen 4";
+  const apiModel = MODEL_MAP[uiModel];
 
-  // 1) Image Generation (Imagen)
-  if (isImage) {
-    const imgRes = await fetch(
-      `https://generativelanguage.googleapis.com/v1/models/${apiModel}:predict?key=${apiKey}`,
+  if (!apiModel) {
+    return json(
       {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          instances: [{ prompt }],
-          parameters: { sampleCount: 1, aspectRatio },
-        }),
-      }
+        error: `Model "${uiModel}" is not supported via OpenRouter (OpenRouter does not support Veo video generation). Please select an image model or use a Google AI Studio key.`,
+      },
+      400
     );
-    const imgData = await imgRes.json().catch(() => ({}));
-    if (!imgRes.ok) {
-      return json({ error: imgData?.error?.message || "Image generation failed" }, 502);
-    }
-    const b64 = imgData?.predictions?.[0]?.bytesBase64Encoded;
-    const mime = imgData?.predictions?.[0]?.mimeType || "image/png";
-    if (!b64) return json({ error: "No image returned by API" }, 502);
-
-    return json({ ok: true, url: `data:${mime};base64,${b64}` });
   }
 
-  // 2) Video Generation (Veo via Gemini API)
-  const startRes = await fetch(
-    `https://generativelanguage.googleapis.com/v1/models/${apiModel}:predictLongRunning?key=${apiKey}`,
-    {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        instances: [{ prompt }],
-        parameters: { aspectRatio },
-      }),
-    }
-  );
+  const res = await fetch("https://openrouter.ai/api/v1/chat/completions", {
+    method: "POST",
+    headers: {
+      "Authorization": `Bearer ${apiKey}`,
+      "Content-Type": "application/json",
+      "HTTP-Referer": req.headers.get("origin") || "https://omnistudio.vercel.app",
+      "X-Title": "OmniStudio",
+    },
+    body: JSON.stringify({
+      model: apiModel,
+      modalities: ["image", "text"],
+      messages: [
+        {
+          role: "user",
+          content: prompt,
+        },
+      ],
+    }),
+  });
 
-  const op = await startRes.json().catch(() => ({}));
-  if (!startRes.ok || !op.name) {
-    return json({ error: op?.error?.message || "Failed to start video generation" }, 502);
-  }
+  const data = await res.json().catch(() => ({}));
 
-  // Poll operation until video is ready (up to ~4.5 minutes)
-  for (let i = 0; i < 55; i++) {
-    await new Promise((r) => setTimeout(r, 5000));
-    const pollRes = await fetch(
-      `https://generativelanguage.googleapis.com/v1/${op.name}?key=${apiKey}`
+  if (!res.ok) {
+    return json(
+      { error: data?.error?.message || "OpenRouter generation failed" },
+      502
     );
-    const pollData = await pollRes.json().catch(() => ({}));
-
-    if (pollData.error) {
-      return json({ error: pollData.error.message || "Video generation error" }, 502);
-    }
-
-    if (pollData.done) {
-      const rawUri =
-        pollData?.response?.generateVideoResponse?.generatedSamples?.[0]?.video?.uri ||
-        pollData?.response?.generatedVideos?.[0]?.video?.uri;
-
-      if (!rawUri) {
-        return json({ error: "Video finished but no file URI was returned." }, 502);
-      }
-
-      // Attach API key so browser can stream and download the MP4 directly
-      const sep = rawUri.includes("?") ? "&" : "?";
-      const downloadUrl = `${rawUri}${sep}key=${apiKey}`;
-
-      return json({ ok: true, url: downloadUrl });
-    }
   }
 
-  return json({ error: "Video generation timed out. Please try again." }, 504);
+  const message = data?.choices?.[0]?.message;
+  const imageUrl =
+    message?.images?.[0]?.image_url?.url ||
+    message?.images?.[0]?.url;
+
+  if (!imageUrl) {
+    return json({ error: "No image was returned by OpenRouter." }, 502);
+  }
+
+  return json({ ok: true, url: imageUrl });
 }
 
 export const POST = safe(POST_);
