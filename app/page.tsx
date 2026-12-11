@@ -2,8 +2,8 @@
 import { useState, useEffect, useRef } from "react";
 
 // ---------- helpers ----------
-const DEMO = true;                 // set to false once real video URLs exist
-const EXT = DEMO ? "txt" : "mp4";  // demo files are text placeholders, not real video
+const DEMO = false;
+const EXT = "mp4";
 const JOB_COST = 10;               // default credits per generated video/image
 const BATCH_CONCURRENCY = 5;       // generate 5 videos at a time in bulk
 
@@ -38,7 +38,7 @@ const PLANS = [
 
 const TITLES: Record<string, string> = { home: "Home", jobs: "My Jobs", history: "Generation History", plans: "Upgrade Plans" };
 const leftLabel = (ms: number) => { const m = Math.max(0, Math.floor(ms / 60000)); return m >= 60 ? `${Math.floor(m / 60)}h ${m % 60}m` : `${m}m`; };
-const fileName = (n: number) => `Video ${n}.${EXT}`;
+const fileName = (n: number, ext = EXT) => `Video ${n}.${ext}`;
 
 /** Parses lines and preserves explicit leading numbers (e.g. "1. Prompt" or "4) Prompt") */
 const parsePromptLines = (text: string, fallbackStart: number) => {
@@ -84,9 +84,18 @@ function makeZipBytes(files: { name: string; data: Uint8Array }[]): Uint8Array[]
 const makeZip = (files: { name: string; data: Uint8Array }[]) =>
   new Blob(makeZipBytes(files) as BlobPart[], { type: "application/zip" });
 
-/** Replace with a real fetch(job.url) once the backend returns video files. */
-const getAsset = async (j: { prompt: string; model: string }) =>
-  new TextEncoder().encode(`OmniStudio demo placeholder\nModel: ${j.model}\nPrompt: ${j.prompt}\n`);
+/** Fetches real generated video/image bytes from the job's output URL. */
+const getAsset = async (j: { url?: string; prompt: string; model: string }): Promise<Uint8Array> => {
+  if (!j.url) {
+    throw new Error("Video URL not ready yet.");
+  }
+  const res = await fetch(j.url);
+  if (!res.ok) {
+    throw new Error(`Failed to download file (${res.status})`);
+  }
+  const buf = await res.arrayBuffer();
+  return new Uint8Array(buf);
+};
 
 function save(blob: Blob, name: string) {
   const a = document.createElement("a");
@@ -132,7 +141,27 @@ const GROUPS = Object.values(G);
 
 type Char = { id: number; name: string; desc: string; img?: string; hue: number };
 type Me = { id: string; name: string; username: string; balance: number; daily_limit: number; daily_used: number; daily_left: number; expires_at: string; package: string; bulk_limit: number; is_trial: boolean; maintenance: { on: boolean; message: string } };
-type Job = { id: number; kind: string; prompt: string; progress: number; hue: number; sel: boolean; model: string; n: number; fail: boolean; refunded: boolean; at: number; edit?: string };
+type Job = {
+  id: number;
+  kind: string;
+  prompt: string;
+  progress: number;
+  hue: number;
+  sel: boolean;
+  model: string;
+  n: number;
+  fail: boolean;
+  refunded: boolean;
+  at: number;
+  edit?: string;
+  url?: string;
+  errorMsg?: string;
+  aspect?: string;
+  res?: string;
+  dur?: string;
+  isImage?: boolean;
+};
+
 const hue = (s: string) => [...s].reduce((a, c) => a + c.charCodeAt(0), 0) % 360;
 const grad = (h: number) => `linear-gradient(135deg,hsl(${h} 60% 40%),hsl(${(h + 60) % 360} 60% 28%))`;
 
@@ -251,22 +280,103 @@ export default function Studio() {
   const [session, setSession] = useState(true); const [loaded, setLoaded] = useState(false); const [now, setNow] = useState(0);
   const [aspect, setAspect] = useState("16:9"); const [res, setRes] = useState("720p"); const [dur, setDur] = useState("10");
 
-  // Process max 5 jobs concurrently (5-by-5 batch execution)
+  // Track which jobs have already started their real backend generation request
+  const startedRef = useRef<Set<number>>(new Set());
+
+  // Process max 5 jobs concurrently against the real generation backend
   useEffect(() => {
-    const t = setInterval(() => {
+    const pending = jobs.filter((j) => j.progress < 100 && !j.fail);
+    if (!pending.length) return;
+
+    const activeSlice = pending.slice(0, BATCH_CONCURRENCY);
+
+    for (const job of activeSlice) {
+      if (startedRef.current.has(job.id)) continue;
+      startedRef.current.add(job.id);
+
+      (async () => {
+        try {
+          const response = await fetch("/api/generate/run", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              prompt: job.prompt,
+              model: job.model,
+              kind: job.kind,
+              aspect: job.aspect ?? "16:9",
+              resolution: job.res ?? "720p",
+              duration: job.dur ?? "10",
+            }),
+          });
+
+          const data = await response.json().catch(() => ({}));
+          const mediaUrl = data.url || data.videoUrl || data.video_url || data.output || data.imageUrl;
+
+          if (!response.ok || !mediaUrl) {
+            setJobs((js) =>
+              js.map((x) =>
+                x.id === job.id
+                  ? {
+                      ...x,
+                      progress: 100,
+                      fail: true,
+                      errorMsg: data.error || "Generation failed on server.",
+                    }
+                  : x
+              )
+            );
+            return;
+          }
+
+          setJobs((js) =>
+            js.map((x) =>
+              x.id === job.id
+                ? {
+                    ...x,
+                    progress: 100,
+                    fail: false,
+                    url: mediaUrl,
+                  }
+                : x
+            )
+          );
+        } catch {
+          setJobs((js) =>
+            js.map((x) =>
+              x.id === job.id
+                ? {
+                    ...x,
+                    progress: 100,
+                    fail: true,
+                    errorMsg: "Network error while generating media.",
+                  }
+                : x
+            )
+          );
+        }
+      })();
+    }
+
+    // Smooth visual progress bar while waiting for the API response (caps at 92% until done)
+    const timer = setInterval(() => {
       setJobs((js) => {
-        const pending = js.filter((j) => j.progress < 100);
-        if (!pending.length) return js;
-        const activeIds = new Set(pending.slice(0, BATCH_CONCURRENCY).map((j) => j.id));
+        const runningIds = new Set(
+          js
+            .filter((j) => j.progress < 100 && !j.fail)
+            .slice(0, BATCH_CONCURRENCY)
+            .map((j) => j.id)
+        );
+        if (!runningIds.size) return js;
         return js.map((j) =>
-          activeIds.has(j.id)
-            ? { ...j, progress: Math.min(100, j.progress + 5 + Math.random() * 9) }
+          runningIds.has(j.id) && j.progress < 92
+            ? { ...j, progress: Math.min(92, j.progress + 3 + Math.random() * 5) }
             : j
         );
       });
-    }, 600);
-    return () => clearInterval(t);
-  }, []);
+    }, 800);
+
+    return () => clearInterval(timer);
+  }, [jobs]);
 
   useEffect(() => { document.documentElement.dataset.dark = dark ? "1" : "0"; }, [dark]);
   useEffect(() => {
@@ -301,22 +411,25 @@ export default function Studio() {
   const modelCredits = selectedModelObj.credits;
 
   const showModel = tool?.kind === "video" || tool?.kind === "bulk" || tool?.group === G.img || ["ext", "ugc", "avatar"].includes(tool?.id ?? "");
-  const running = jobs.filter((j) => j.progress < 100).length;
+  const running = jobs.filter((j) => j.progress < 100 && !j.fail).length;
 
   const parsedBulk = parsePromptLines(bulk, nextNo);
   const parsedVideo = parsePromptLines(prompt, nextNo);
 
-  const isDone = (j: Job) => j.progress >= 100 && !j.fail;
+  const isDone = (j: Job) => j.progress >= 100 && !j.fail && Boolean(j.url);
   const ordered = [...jobs].sort((a, b) => a.n - b.n);
   const doneList = ordered.filter(isDone);
   const failedList = ordered.filter((j) => j.progress >= 100 && j.fail);
   const chosen = doneList.filter((j) => j.sel);
   const dlList = chosen.length ? chosen : doneList;
 
-  const pendingIds = ordered.filter((j) => j.progress < 100).map((j) => j.id);
+  const pendingIds = ordered.filter((j) => j.progress < 100 && !j.fail).map((j) => j.id);
   const activeBatchSet = new Set(pendingIds.slice(0, BATCH_CONCURRENCY));
 
-  const nameFor = (j: Job) => fileName(nameMode === "seq" ? dlList.indexOf(j) + 1 : j.n);
+  const nameFor = (j: Job) => {
+    const ext = j.isImage ? "png" : EXT;
+    return fileName(nameMode === "seq" ? dlList.indexOf(j) + 1 : j.n, ext);
+  };
 
   const downloadZip = async () => {
     if (!nameMode || !dlList.length) return;
@@ -324,6 +437,8 @@ export default function Studio() {
     try {
       const files = await Promise.all(dlList.map(async (j) => ({ name: nameFor(j), data: await getAsset(j) })));
       save(makeZip(files), "omnistudio-videos.zip");
+    } catch (err) {
+      alert(err instanceof Error ? err.message : "Could not download ZIP.");
     } finally {
       setZipping(false);
     }
@@ -335,9 +450,12 @@ export default function Studio() {
     try {
       for (const j of dlList) {
         const data = await getAsset(j);
-        save(new Blob([data as BlobPart]), nameFor(j));
-        await new Promise((r) => setTimeout(r, 250));
+        const mime = j.isImage ? "image/png" : "video/mp4";
+        save(new Blob([data as BlobPart], { type: mime }), nameFor(j));
+        await new Promise((r) => setTimeout(r, 300));
       }
+    } catch (err) {
+      alert(err instanceof Error ? err.message : "Could not download all files.");
     } finally {
       setDownloadingAll(false);
     }
@@ -345,8 +463,13 @@ export default function Studio() {
 
   const downloadOne = async (j: Job) => {
     if (!nameMode) return;
-    const data = await getAsset(j);
-    save(new Blob([data as BlobPart]), nameFor(j));
+    try {
+      const data = await getAsset(j);
+      const mime = j.isImage ? "image/png" : "video/mp4";
+      save(new Blob([data as BlobPart], { type: mime }), nameFor(j));
+    } catch (err) {
+      alert(err instanceof Error ? err.message : "Could not download file.");
+    }
   };
 
   const charge = async (count: number, kind: string, modelName: string = curModel): Promise<boolean> => {
@@ -370,7 +493,24 @@ export default function Studio() {
     const p = (j.edit ?? j.prompt).trim();
     if (!p) return;
     if (!(await charge(1, "regenerate", j.model))) return;
-    setJobs((js) => js.map((x) => x.id === j.id ? { ...x, prompt: p, edit: undefined, progress: 0, fail: DEMO_FAIL.test(p), refunded: false, hue: hue(p) } : x));
+    startedRef.current.delete(j.id);
+    setJobs((js) =>
+      js.map((x) =>
+        x.id === j.id
+          ? {
+              ...x,
+              prompt: p,
+              edit: undefined,
+              progress: 0,
+              fail: DEMO ? DEMO_FAIL.test(p) : false,
+              errorMsg: undefined,
+              url: undefined,
+              refunded: false,
+              hue: hue(p),
+            }
+          : x
+      )
+    );
   };
 
   const regenerateAllFailed = async () => {
@@ -379,11 +519,22 @@ export default function Studio() {
     try {
       if (!(await charge(failedList.length, "regenerate_bulk", failedList[0].model))) return;
       const failIds = new Set(failedList.map((f) => f.id));
+      failedList.forEach((f) => startedRef.current.delete(f.id));
       setJobs((js) =>
         js.map((x) => {
           if (!failIds.has(x.id)) return x;
           const p = (x.edit ?? x.prompt).trim() || x.prompt;
-          return { ...x, prompt: p, edit: undefined, progress: 0, fail: DEMO_FAIL.test(p), refunded: false, hue: hue(p) };
+          return {
+            ...x,
+            prompt: p,
+            edit: undefined,
+            progress: 0,
+            fail: DEMO ? DEMO_FAIL.test(p) : false,
+            errorMsg: undefined,
+            url: undefined,
+            refunded: false,
+            hue: hue(p),
+          };
         })
       );
     } finally {
@@ -410,8 +561,12 @@ export default function Studio() {
         hue: hue(item.prompt),
         sel: false,
         model: curModel,
-        fail: DEMO_FAIL.test(item.prompt),
+        fail: DEMO ? DEMO_FAIL.test(item.prompt) : false,
         refunded: false,
+        aspect,
+        res,
+        dur,
+        isImage: isImageTool,
       })),
     ]);
     setNextNo(highestN + 1);
@@ -777,7 +932,27 @@ export default function Studio() {
                       opacity: j.progress < 100 ? (isQueued ? 0.35 : 0.65) : 1,
                     }}
                   >
-                    {failed ? "Failed" : isQueued ? "Queued" : j.progress < 100 ? `${Math.floor(j.progress)}%` : "Ready"}
+                    {isDone(j) && j.url && !j.isImage ? (
+                      <video
+                        src={j.url}
+                        muted
+                        loop
+                        playsInline
+                        onMouseEnter={(e) => e.currentTarget.play().catch(() => {})}
+                        onMouseLeave={(e) => e.currentTarget.pause()}
+                        style={{ width: "100%", height: "100%", objectFit: "cover" }}
+                      />
+                    ) : isDone(j) && j.url && j.isImage ? (
+                      <img src={j.url} alt={j.prompt} style={{ width: "100%", height: "100%", objectFit: "cover" }} />
+                    ) : failed ? (
+                      "Failed"
+                    ) : isQueued ? (
+                      "Queued"
+                    ) : j.progress < 100 ? (
+                      `${Math.floor(j.progress)}%`
+                    ) : (
+                      "Ready"
+                    )}
                   </div>
                   <div className="t">
                     <label style={{ display: "flex", gap: 6, margin: 0, color: failed ? "#e5484d" : "var(--ink)" }}>
@@ -790,7 +965,7 @@ export default function Studio() {
                     {failed && (
                       <>
                         <div style={{ color: "#e5484d", fontWeight: 600, fontSize: 12.5, whiteSpace: "normal", marginTop: 4 }}>
-                          Failed / Policy violation. Edit prompt or retry:
+                          {j.errorMsg ?? "Failed / Policy violation. Edit prompt or retry:"}
                         </div>
                         <input
                           style={{ marginTop: 6, borderColor: "#e5484d" }}
