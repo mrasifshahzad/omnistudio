@@ -35,7 +35,7 @@ async function POST_(req: Request) {
   // 1) Image Generation (Imagen)
   if (isImage) {
     const imgRes = await fetch(
-      `https://generativelanguage.googleapis.com/v1beta/models/${apiModel}:predict?key=${apiKey}`,
+      `https://generativelanguage.googleapis.com/v1/models/${apiModel}:predict?key=${apiKey}`,
       {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -58,7 +58,7 @@ async function POST_(req: Request) {
 
   // 2) Video Generation (Veo via Gemini API)
   const startRes = await fetch(
-    `https://generativelanguage.googleapis.com/v1beta/models/${apiModel}:predictLongRunning?key=${apiKey}`,
+    `https://generativelanguage.googleapis.com/v1/models/${apiModel}:predictLongRunning?key=${apiKey}`,
     {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -78,7 +78,7 @@ async function POST_(req: Request) {
   for (let i = 0; i < 55; i++) {
     await new Promise((r) => setTimeout(r, 5000));
     const pollRes = await fetch(
-      `https://generativelanguage.googleapis.com/v1beta/${op.name}?key=${apiKey}`
+      `https://generativelanguage.googleapis.com/v1/${op.name}?key=${apiKey}`
     );
     const pollData = await pollRes.json().catch(() => ({}));
 
